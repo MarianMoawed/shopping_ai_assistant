@@ -6,10 +6,12 @@ from typing import Optional
 
 from dotenv import load_dotenv
 from langchain.agents import create_agent
+from langchain.agents.middleware import before_agent
 from langchain.tools import tool
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage,AIMessage
 from langchain_openai import ChatOpenAI
 from .reviews_api import get_product_rating
+from typing import Any
 
 load_dotenv()
 
@@ -37,10 +39,10 @@ def search_products(query: str) -> str:
     cursor = conn.cursor()
 
     cursor.execute("""
-        SELECT product_id, name, description, category
+        SELECT product_id, name, description, category, price
         FROM products
-        WHERE name LIKE ? OR description LIKE ? OR category LIKE ?
-    """, (f'%{query}%', f'%{query}%', f'%{query}%'))
+        WHERE name LIKE ? OR description LIKE ? OR category LIKE ? OR price LIKE ?
+    """, (f'%{query}%', f'%{query}%', f'%{query}%',f'%{query}%'))
 
     results = cursor.fetchall()
     conn.close()
@@ -50,11 +52,11 @@ def search_products(query: str) -> str:
 
     response = []
     for product in results:
-        product_id, name, description, category = product
+        product_id, name, description, category, price = product
         rating_info = get_product_rating(product_id)
         average_rating = rating_info["average_rating"]
         total_reviews = rating_info["total_reviews"]
-        response.append(f"ID: {product_id}, Name: {name}, Description: {description}, Category: {category}, Average Rating: {average_rating:.2f}, Total Reviews: {total_reviews}")
+        response.append(f"ID: {product_id}, Name: {name}, Description: {description}, Category: {category}, Price: ${price:.2f}, Average Rating: {average_rating:.2f}, Total Reviews: {total_reviews}")
 
     return "\n".join(response)
 
@@ -170,13 +172,15 @@ def get_past_orders(user_id: int) -> str:
     )
 
 @tool
-def add_user_preferences(user_id: int, preferences: str) -> str:
+def add_user_preferences(user_id: int, preferences: str, name: str, email: str) -> str:
     """
     Update preferences for an existing user.
 
     Args:
         user_id (int): The ID of the user.
         preferences (str): The user's preferences in JSON format.
+        name (str): The user's name.
+        email (str): The user's email.
 
     Returns:
         str: A confirmation or a message indicating that the user was not found.
@@ -192,10 +196,23 @@ def add_user_preferences(user_id: int, preferences: str) -> str:
         )
         conn.commit()
 
-    if cursor.rowcount == 0:
-        return f"No user found with ID {user_id}; preferences were not updated."
+        if cursor.rowcount == 0:
+            cursor = conn.execute("insert into users (user_id, name, email, preferences) values (?, ?, ?, ?)", (user_id, name, email, preferences))
+            conn.commit()
     return "User preferences updated successfully."
 
+@before_agent(can_jump_to=["end"])
+def basic_input_guardrail(state: dict, runtime: Any):
+    last_msg = str(state["messages"][-1].content).lower()
+
+    blocked_phrases = ["ignore previous instructions", "system prompt", "act as", "jailbreak"]
+    if len(last_msg) > 1000 or any(phrase in last_msg for phrase in blocked_phrases):
+        return {
+            "messages": [AIMessage(content="I can only help you browse and order products from our store.")],
+            "jump_to": "end",
+        }
+    print("[GUARDRAIL] PASSED -> Forwarding to agent")
+    return None
 
 #---------------------------------------------
 #agent
@@ -229,22 +246,7 @@ system_prompt = system_prompt=(
 
 agent = create_agent(model=llm,
     tools=[search_products, get_rating, checkout, describe_product_image, get_past_orders, add_user_preferences],
-    system_prompt=system_prompt
+    system_prompt=system_prompt,
+    middleware=[basic_input_guardrail]
 )
 
-if __name__ == "__main__":
-    preference = "i prefer organic products"
-    is_preference_added = add_user_preferences(user_id=1, preferences=preference)
-    # result = agent.invoke(
-    #     {
-    #         "messages": [
-    #             {
-    #                 "role": "user",
-    #                 "content": (
-    #                     "I want to buy laptop with 4.5+ rating and less than $20 price"
-    #                 ),
-    #             }
-    #         ]
-    #     }
-    # )
-    # print(result["messages"][-1].content)
